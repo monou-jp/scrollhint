@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ScrollHint tests</title>
+  <style>
+    html, body { margin: 0; padding: 0; }
+    body { font: 14px/1.5 monospace; }
+    #result { position: fixed; top: 0; right: 0; width: 50%; max-height: 100vh; overflow: auto; background: #fff; border-left: 1px solid #ccc; margin: 0; padding: 8px; z-index: 10; white-space: pre-wrap; }
+    .sec { height: 1000px; border-top: 1px solid #ddd; box-sizing: border-box; }
+    .short { height: 200px; }
+    .box { height: 400px; overflow: auto; position: relative; }
+    .box .sec { height: 500px; }
+  </style>
+</head>
+<body>
+<pre id="result">running...</pre>
+<div id="fixture"></div>
+
+<script src="../scrollhint.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var fixture = document.getElementById('fixture');
+  var out = document.getElementById('result');
+  var tests = [];
+  var expectedErrors = 0;
+
+  window.addEventListener('error', function (e) {
+    if (expectedErrors > 0) { expectedErrors--; e.preventDefault(); }
+  });
+
+  function test(name, fn) { tests.push({ name: name, fn: fn }); }
+  function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
+  function eq(a, b, msg) { if (a !== b) throw new Error((msg || 'not equal') + ': expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a)); }
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function frames() {
+    return new Promise(function (r) { requestAnimationFrame(function () { requestAnimationFrame(function () { r(); }); }); });
+  }
+  function scrollToY(y) {
+    window.scrollTo(0, y);
+    window.dispatchEvent(new Event('scroll'));
+    return frames();
+  }
+  function $(s) { return document.querySelector(s); }
+
+  function page(html) {
+    fixture.innerHTML = html;
+    window.scrollTo(0, 0);
+  }
+
+  var basicHTML =
+    '<nav class="toc">' +
+    '  <a href="#a">A</a><a href="#b">B</a><a href="#c">C</a>' +
+    '</nav>' +
+    '<ul class="nav2"><li><a href="#b">B</a></li></ul>' +
+    '<section id="a" class="sec js">A</section>' +
+    '<section id="b" class="sec js">B</section>' +
+    '<section id="c" class="sec js">C</section>' +
+    '<div style="height:1200px"></div>';
+
+  // fixture starts at y = toc height; compute positions via offsetTop instead of hardcoding
+  function topOf(sel) { return $(sel).getBoundingClientRect().top + window.pageYOffset; }
+
+  // ------------------------------------------------------------
+  test('selector sections + bindTOC with comma separated tocSelector + aria-current', async function () {
+    page(basicHTML);
+    var inst = scrollhint({ sections: '.js', bindTOC: true, tocSelector: '.toc, .nav2', softRefresh: false });
+    await scrollToY(topOf('#b') + 10);
+    eq(inst.getActive().id, '#b', 'active');
+    assert($('#b').classList.contains('is-active'), 'section class');
+    assert($('.toc a[href="#b"]').classList.contains('is-current'), 'toc link class');
+    assert($('.nav2 a[href="#b"]').classList.contains('is-current'), 'second toc scope');
+    eq($('.toc a[href="#b"]').getAttribute('aria-current'), 'location', 'aria-current');
+    assert(!$('.toc a[href="#a"]').classList.contains('is-current'), 'other link not current');
+
+    await scrollToY(topOf('#c') + 10);
+    assert(!$('.toc a[href="#b"]').classList.contains('is-current'), 'previous link cleared');
+    eq($('.toc a[href="#b"]').getAttribute('aria-current'), null, 'aria-current cleared');
+    inst.destroy();
+  });
+
+  test('global onEnter / onLeave / onChange are called', async function () {
+    page(basicHTML);
+    var log = [];
+    var inst = scrollhint({
+      sections: '.js', softRefresh: false,
+      onEnter: function (ctx) { log.push('enter' + ctx.id); },
+      onLeave: function (ctx) { log.push('leave' + ctx.id); },
+      onChange: function (n, p) { log.push('change:' + (n ? n.id : '-') + '/' + (p ? p.id : '-')); }
+    });
+    await scrollToY(topOf('#a') + 1);
+    await scrollToY(topOf('#b') + 1);
+    eq(log.join(','), 'enter#a,change:#a/-,leave#a,enter#b,change:#b/#a');
+    inst.destroy();
+  });
+
+  test('destroy() cancels pending soft refresh and only fires onLeave for the active section', async function () {
+    page(basicHTML);
+    var leaves = [];
+    var inst = scrollhint({
+      sections: '.js', softRefreshDelay: 30,
+      onLeave: function (ctx) { leaves.push(ctx.id); }
+    });
+    await scrollToY(topOf('#b') + 1);
+    inst.destroy();
+    eq(leaves.join(','), '#b', 'onLeave only for active');
+    await wait(80);
+    await frames();
+    eq(document.querySelectorAll('.is-active').length, 0, 'no class revived after destroy');
+    eq(inst.getActive(), null);
+  });
+
+  test('offset given as string is treated as number', async function () {
+    page(basicHTML);
+    var inst = scrollhint({ sections: '.js', offset: '100', softRefresh: false });
+    await scrollToY(topOf('#b') - 50); // line = top(b) + 50
+    eq(inst.getActive().id, '#b');
+    inst.destroy();
+  });
+
+  test('single Element and array of selector strings are accepted', async function () {
+    page(basicHTML);
+    var i1 = scrollhint({ sections: $('#b'), softRefresh: false });
+    var i2 = scrollhint({ sections: ['#a', '#c'], softRefresh: false });
+    eq(i1.sections.length, 1);
+    eq(i2.sections.length, 2);
+    i1.destroy(); i2.destroy();
+  });
+
+  test('last short section becomes active at the bottom of the page', async function () {
+    page(
+      '<section id="a" class="sec js">A</section>' +
+      '<section id="b" class="sec js">B</section>' +
+      '<section id="z" class="sec short js">Z</section>'
+    );
+    var inst = scrollhint({ sections: '.js', softRefresh: false });
+    await scrollToY(document.documentElement.scrollHeight);
+    eq(inst.getActive().id, '#z');
+    inst.destroy();
+
+    var inst2 = scrollhint({ sections: '.js', softRefresh: false, activateLastAtBottom: false });
+    await frames();
+    eq(inst2.getActive().id, '#b', 'option can be disabled');
+    inst2.destroy();
+  });
+
+  test('throttle fallback applies the final scroll position (trailing call)', async function () {
+    page(basicHTML);
+    var inst = scrollhint({ sections: '.js', useRAF: false, throttle: 100, softRefresh: false });
+    window.scrollTo(0, topOf('#a') + 1); window.dispatchEvent(new Event('scroll'));
+    window.scrollTo(0, topOf('#c') + 1); window.dispatchEvent(new Event('scroll'));
+    await wait(200);
+    eq(inst.getActive().id, '#c');
+    inst.destroy();
+  });
+
+  test('a throwing callback does not break internal state', async function () {
+    page(basicHTML);
+    expectedErrors = 1;
+    var inst = scrollhint({
+      sections: '.js', softRefresh: false,
+      onEnter: function (ctx) { if (ctx.id === '#a') throw new Error('boom'); }
+    });
+    await scrollToY(topOf('#a') + 1);
+    eq(inst.getActive().id, '#a');
+    await scrollToY(topOf('#b') + 1);
+    eq(inst.getActive().id, '#b');
+    eq(document.querySelectorAll('.is-active').length, 1, 'only one active class');
+    await wait(10);
+    eq(expectedErrors, 0, 'error was rethrown asynchronously');
+    inst.destroy();
+  });
+
+  test('ids with special characters and URL-encoded / absolute hrefs are matched', async function () {
+    var here = location.href.split('#')[0];
+    page(
+      '<nav class="toc">' +
+      '  <a id="l1" href="#%E6%A6%82%E8%A6%81">jp</a>' +
+      '  <a id="l2" href="' + here + '#q&quot;x">abs</a>' +
+      '  <a id="l3" href="/other-page.html#q&quot;x">other</a>' +
+      '</nav>' +
+      '<section id="概要" class="sec js">jp</section>' +
+      '<section id="q&quot;x" class="sec js">quote</section>' +
+      '<div style="height:1200px"></div>'
+    );
+    var inst = scrollhint({ sections: '.js', bindTOC: true, tocSelector: '.toc', softRefresh: false });
+    await scrollToY(topOf('.js') + 1);
+    assert($('#l1').classList.contains('is-current'), 'encoded japanese hash');
+    await scrollToY(topOf('.js:nth-of-type(2)') + 1);
+    assert($('#l2').classList.contains('is-current'), 'absolute url to same page');
+    assert(!$('#l3').classList.contains('is-current'), 'link to other page is ignored');
+    inst.destroy();
+  });
+
+  test('data-scrollhint-toc works without bindTOC, uses tocClass', async function () {
+    page(
+      '<div class="x" id="tgt">x</div>' +
+      '<section id="a" class="sec js" data-scrollhint-toc=".x">A</section>' +
+      '<div style="height:1200px"></div>'
+    );
+    var inst = scrollhint({ sections: '.js', tocClass: 'on', softRefresh: false });
+    await scrollToY(topOf('#a') + 1);
+    assert($('#tgt').classList.contains('on'));
+    inst.destroy();
+    assert(!$('#tgt').classList.contains('on'), 'cleared on destroy');
+  });
+
+  test('applyTo with multiple classes, element and selector', async function () {
+    page(basicHTML + '<div id="cta">cta</div>');
+    var inst = scrollhint({
+      softRefresh: false,
+      sections: [{ target: '#b', enterClass: 'x y', applyTo: [{ element: $('#cta'), className: 'p q' }, { selector: '.toc', className: 'r' }] }]
+    });
+    await scrollToY(topOf('#b') + 1);
+    assert($('#b').classList.contains('x') && $('#b').classList.contains('y'), 'multiple enter classes');
+    assert($('#cta').classList.contains('p') && $('#cta').classList.contains('q'), 'element target');
+    assert($('.toc').classList.contains('r'), 'selector target');
+    await scrollToY(0);
+    assert(!$('#cta').classList.contains('p'), 'removed on leave');
+    inst.destroy();
+  });
+
+  test('scroll container option', async function () {
+    page(
+      '<div class="box" id="box">' +
+      '  <section id="ba" class="sec bjs">A</section>' +
+      '  <section id="bb" class="sec bjs">B</section>' +
+      '  <section id="bc" class="sec bjs">C</section>' +
+      '</div>'
+    );
+    var box = $('#box');
+    var inst = scrollhint({ sections: '.bjs', container: '#box', softRefresh: false });
+    await frames();
+    eq(inst.getActive().id, '#ba');
+    box.scrollTop = 510; box.dispatchEvent(new Event('scroll'));
+    await frames();
+    eq(inst.getActive().id, '#bb');
+    inst.scrollTo('#bc');
+    box.dispatchEvent(new Event('scroll'));
+    await frames();
+    eq(inst.getActive().id, '#bc', 'scrollTo inside container');
+    inst.destroy();
+  });
+
+  test('scrollTo() respects offset; ctx has index and clamped progress', async function () {
+    page(basicHTML);
+    var last;
+    var inst = scrollhint({ sections: '.js', offset: 60, softRefresh: false, onUpdate: function (c) { last = c; } });
+    inst.scrollTo(2);
+    window.dispatchEvent(new Event('scroll'));
+    await frames();
+    eq(inst.getActive().id, '#c');
+    assert(Math.abs(window.pageYOffset - (topOf('#c') - 60)) <= 2, 'positioned under offset');
+    window.dispatchEvent(new Event('scroll'));
+    await frames();
+    eq(last.index, 2);
+    assert(last.progress >= 0 && last.progress <= 1, 'progress clamped');
+    inst.destroy();
+  });
+
+  test('rebuild() picks up new sections and keeps the current one silently', async function () {
+    page(basicHTML);
+    var enters = 0;
+    var inst = scrollhint({ sections: '.js', softRefresh: false, onEnter: function () { enters++; } });
+    await scrollToY(topOf('#a') + 1);
+    eq(enters, 1);
+    var extra = document.createElement('section');
+    extra.id = 'd'; extra.className = 'sec js';
+    fixture.appendChild(extra);
+    inst.rebuild();
+    eq(inst.sections.length, 4);
+    eq(inst.getActive().id, '#a');
+    await frames();
+    eq(enters, 1, 'no extra onEnter');
+    inst.destroy();
+  });
+
+  test('pause() stops updates, resume() re-applies', async function () {
+    page(basicHTML);
+    var inst = scrollhint({ sections: '.js', softRefresh: false });
+    await scrollToY(topOf('#a') + 1);
+    inst.pause();
+    await scrollToY(topOf('#c') + 1);
+    eq(inst.getActive().id, '#a', 'paused');
+    inst.resume();
+    await frames();
+    eq(inst.getActive().id, '#c', 'resumed');
+    inst.destroy();
+  });
+
+  test('SCROLLHINT_CONFIG overrides options and ignores __proto__', async function () {
+    page(basicHTML);
+    window.SCROLLHINT_CONFIG = JSON.parse('{"activeClass":"g","__proto__":{"polluted":1}}');
+    var inst = scrollhint({ sections: '.js', activeClass: 'local', softRefresh: false });
+    delete window.SCROLLHINT_CONFIG;
+    eq(inst.cfg.activeClass, 'g');
+    eq(({}).polluted, undefined);
+    eq(inst.cfg.polluted, undefined);
+    inst.destroy();
+  });
+
+  test('"#id" targets work for ids that are not valid CSS selectors', async function () {
+    page('<section id="1st" class="sec">1</section><section id="a.b" class="sec">2</section><div style="height:1200px"></div>');
+    var inst = scrollhint({ sections: ['#1st', '#a.b'], softRefresh: false });
+    eq(inst.sections.length, 2);
+    assert(inst.scrollTo('#a.b'), 'scrollTo resolves');
+    inst.destroy();
+  });
+
+  test('version is exposed', async function () {
+    assert(/^\d+\.\d+\.\d+$/.test(scrollhint.version));
+  });
+
+  // ------------------------------------------------------------
+  (async function run() {
+    var lines = [];
+    var failed = 0;
+    for (var i = 0; i < tests.length; i++) {
+      try {
+        await tests[i].fn();
+        lines.push('ok   - ' + tests[i].name);
+      } catch (e) {
+        failed++;
+        lines.push('FAIL - ' + tests[i].name + '\n       ' + (e && e.message));
+      }
+      fixture.innerHTML = '';
+      window.scrollTo(0, 0);
+    }
+    lines.push('');
+    lines.push('# ' + (tests.length - failed) + '/' + tests.length + ' passed');
+    lines.push(failed ? 'RESULT: FAIL' : 'RESULT: PASS');
+    out.textContent = lines.join('\n');
+  })();
+})();
+</script>
+</body>
+</html>

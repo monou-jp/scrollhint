@@ -1,0 +1,31 @@
+{
+  "name": "scrollhint",
+  "version": "0.2.0",
+  "description": "Lightweight, dependency-free scroll section switcher (TOC highlight / CTA switch / nav active state).",
+  "main": "scrollhint.js",
+  "files": [
+    "scrollhint.js",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/run.js",
+    "sync-docs": "node -e \"require('fs').copyFileSync('scrollhint.js','docs/scrollhint.js')\""
+  },
+  "keywords": [
+    "scroll",
+    "scrollspy",
+    "toc",
+    "table-of-contents",
+    "navigation",
+    "vanilla-js"
+  ],
+  "author": "門王 (https://monou.jp)",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/monou-jp/scrollhint.git"
+  },
+  "homepage": "https://monou-jp.github.io/scrollhint/"
+}
